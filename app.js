@@ -802,7 +802,7 @@ function renderBuyLot() {
             <div class="row" style="margin-bottom:10px;">
               <div><div class="stat-label">Harga / Lot</div><div style="font-weight:800;color:#059669;">${rp(c.price_per_lot)}</div></div>
               <div><div class="stat-label">Aktif Mulai</div><div style="font-weight:800;">${esc(c.active_month)}</div></div>
-              <div><div class="stat-label">Sisa Lot</div><div style="font-weight:800;">${isFull ? '0' : slotsLeft} / ${c.max_lots}</div></div>
+              <div><div class="stat-label">Lot Terjual</div><div style="font-weight:800;">${c.lots_sold} / ${c.max_lots}</div></div>
             </div>
             <div style="background:var(--bg-body);border-radius:999px;height:8px;margin-bottom:10px;overflow:hidden;border:1px solid var(--border);">
               <div style="height:100%;width:${pct}%;background:var(--text-main);border-radius:999px;transition:width 0.4s;"></div>
