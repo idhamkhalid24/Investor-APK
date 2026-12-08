@@ -6,8 +6,7 @@
 const SUPABASE_URL = 'https://ismjupxoiywttkrekmfg.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlzbWp1cHhvaXl3dHRrcmVrbWZnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkyNzc4MDEsImV4cCI6MjA5NDg1MzgwMX0.WVwqEdkPQ_x9NWR8QXTm85mIAvN8d9V2FaMJ2NiAMC0';
 const SESSION_KEY = 'investor_tracker_portal_session';
-const WORKER_URL = 'https://rocky-notif-worker.alfajrihanif24.workers.dev';
-const MIDTRANS_WORKER_URL = 'https://midtrans-worker.alfajrihanif24.workers.dev'; // Worker untuk generate token Midtrans
+const EDGE_FUNCTION_BASE_URL = 'https://ulxirpihvpgcgmkontnp.supabase.co/functions/v1/rocky-notif';
 const MIDTRANS_CLIENT_KEY = 'Mid-client-QZZUlxu3GpoxkPHt'; // Production Client Key
 
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
@@ -728,10 +727,38 @@ async function boot() {
     // Register FCM token with Android bridge (for push notifications)
     try {
       if (window.InvestorAndroid && window.InvestorAndroid.setInvestorSession) {
+        const notifProducts = new Set();
+        const myBatchIds = new Set();
+        const myBatchNames = new Set();
+
+        (state.batches || []).forEach(b => {
+          const bName = String(b.batch_name || '').trim().toLowerCase();
+          if (bName) {
+            notifProducts.add(bName);
+            myBatchNames.add(bName);
+          }
+          if (b.id) myBatchIds.add(String(b.id));
+        });
+
+        const matchingProjIds = new Set(
+          (state.projects || [])
+            .filter(p => myBatchNames.has(String(p.name || '').trim().toLowerCase()))
+            .map(p => String(p.id))
+        );
+
+        (state.investorProducts || []).forEach(prod => {
+          const linkId = String(prod.investor_batch_id || '');
+          if (!linkId) return;
+          if (myBatchIds.has(linkId) || matchingProjIds.has(linkId)) {
+            const pName = String(prod.nama_produk || '').trim().toLowerCase();
+            if (pName) notifProducts.add(pName);
+          }
+        });
+
         const sessionPayload = JSON.stringify({
           investorId: String(state.me.id || ''),
           name: String(state.me.name || ''),
-          products: state.batches.map(b => String(b.batch_name || '').trim().toLowerCase()).filter(Boolean)
+          products: [...notifProducts]
         });
         window.InvestorAndroid.setInvestorSession(sessionPayload);
         console.log('[FCM] Investor session sent to Android:', sessionPayload);
@@ -894,51 +921,41 @@ window.buyLot = async function(catalogId, batchName, pricePerLot, maxLots) {
     modal.remove();
     setBusy(true);
     try {
-      const { data: trx, error: errTrx } = await sb.from('investment_purchases').insert([{
-        investor_id: state.me.id,
-        catalog_id: catalogId,
-        lots: lots,
-        amount: amount,
-        payment_status: 'pending',
-        approval_status: 'waiting'
-      }]).select().single();
-      if (errTrx) throw errTrx;
-      
-      // Request Snap Token dari Cloudflare Worker
-      const res = await fetch(MIDTRANS_WORKER_URL, {
+      // Buat order + Snap token via Supabase Edge Function (nominal divalidasi backend)
+      const res = await fetch(`${EDGE_FUNCTION_BASE_URL}/create-investment-order`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          order_id: trx.id,
-          gross_amount: amount,
-          first_name: state.me.name,
-          email: state.me.email || 'investor@rockyhijab.com',
-          phone: state.me.phone || '08000000000'
+          investor_id: state.me.id,
+          investor_name: state.me.name,
+          investor_email: state.me.email || '',
+          investor_phone: state.me.phone || '',
+          catalog_id: catalogId,
+          lots,
+          amount,
+          batch_name: batchName,
         })
       });
-      
-      if (!res.ok) throw new Error('Gagal menghubungi server pembayaran');
-      const data = await res.json();
-      
-      if (!data.token) {
-        const errMsg = data.error_messages ? data.error_messages.join(', ') : JSON.stringify(data);
+
+      const data = await res.json().catch(() => ({}));
+      const snapToken = data.snap_token || data.token || '';
+      if (!res.ok || !snapToken) {
+        const errMsg = data.error || (data.error_messages ? data.error_messages.join(', ') : JSON.stringify(data));
         throw new Error('Gagal mendapatkan token Midtrans: ' + errMsg);
       }
-      
-      // Simpan snap token ke database
-      await sb.from('investment_purchases').update({ midtrans_snap_token: data.token }).eq('id', trx.id);
-      
+
       // Tampilkan popup Snap
       if (window.snap) {
-        window.snap.pay(data.token, {
+        window.snap.pay(snapToken, {
           onSuccess: async function(result) {
-            // Update status pembayaran jadi paid
-            await sb.from('investment_purchases').update({ 
+            const matchOrderId = result?.order_id || data.order_id;
+            const upd = sb.from('investment_purchases').update({
               payment_status: 'paid',
-              midtrans_order_id: result.order_id,
+              midtrans_order_id: matchOrderId,
               paid_at: new Date().toISOString()
-            }).eq('id', trx.id);
-            
+            });
+            await (data.purchase_id ? upd.eq('id', data.purchase_id) : upd.eq('midtrans_order_id', matchOrderId));
+
             toast('Pembayaran berhasil! Menunggu konfirmasi admin.');
             await loadMyPurchases();
             await loadCatalog();
@@ -959,7 +976,7 @@ window.buyLot = async function(catalogId, batchName, pricePerLot, maxLots) {
       } else {
         toast('Sistem pembayaran Midtrans belum termuat, hubungi admin.');
       }
-      
+
     } catch(e) {
       console.error(e);
       toast('Gagal memproses pembelian: ' + (e.message || ''), true);
